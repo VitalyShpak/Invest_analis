@@ -213,7 +213,6 @@ Invest_analis/
 │   ├── package.json
 │   └── vite.config.js
 ├── .gitignore
-├── 1.txt
 ├── compose.yaml
 └── README.md
 ```
