@@ -67,9 +67,11 @@ async def get_current_user(
     
     token = credentials.credentials
     payload = decode_token(token)
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Нужен access token")
     user_id: str = payload.get("sub")
     
-    if user_id is None:
+    if user_id is None or not str(user_id).isdigit():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token payload",
@@ -98,3 +100,10 @@ async def get_current_user(
         )
     
     return user
+
+
+async def get_admin_user(current_user = Depends(get_current_user)):
+    # Роль читается из БД при каждом запросе, а не из сохранённого JWT.
+    if current_user.role != "admin" or not current_user.is_verified:
+        raise HTTPException(status_code=403, detail="Доступ только для подтверждённого администратора")
+    return current_user

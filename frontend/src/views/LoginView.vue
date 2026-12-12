@@ -66,7 +66,7 @@ async function handleLogin() {
   
   try {
     await authStore.login(form.value.email, form.value.password)
-    router.push('/portfolio')
+    router.push(authStore.isAdmin ? '/admin' : '/portfolio')
   } catch (err) {
     error.value = err.response?.data?.detail || 'Ошибка входа'
   } finally {

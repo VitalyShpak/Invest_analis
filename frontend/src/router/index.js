@@ -3,6 +3,12 @@ import { useAuthStore } from '../stores/auth'
 
 const routes = [
   {
+    path: '/admin',
+    name: 'Admin',
+    component: () => import('../views/AdminView.vue'),
+    meta: { requiresAuth: true, requiresAdmin: true }
+  },
+  {
     path: '/',
     name: 'Home',
     component: () => import('../views/HomeView.vue')
@@ -55,16 +61,22 @@ const router = createRouter({
   routes
 })
 
-router.beforeEach((to, from, next) => {
+router.beforeEach(async (to, from, next) => {
   const authStore = useAuthStore()
+  if (authStore.isAuthenticated && !authStore.user) {
+    await authStore.fetchUser()
+  }
+  const home = authStore.isAdmin ? '/admin' : '/portfolio'
   
   if (to.meta.requiresAuth && !authStore.isAuthenticated) {
     next('/login')
-  } else if (to.meta.guest && authStore.isAuthenticated) {
+  } else if (to.meta.requiresAdmin && !authStore.isAdmin) {
     next('/portfolio')
+  } else if (to.meta.guest && authStore.isAuthenticated) {
+    next(home)
   } else if (to.path === '/' && authStore.isAuthenticated) {
     // Authenticated users go to portfolio by default
-    next('/portfolio')
+    next(home)
   } else {
     next()
   }

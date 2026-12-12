@@ -1,6 +1,6 @@
 from typing import Optional
 
-from sqlalchemy import Column, Integer, String, DateTime, Float, Boolean, Text, Enum as SQLEnum
+from sqlalchemy import Column, Integer, BigInteger, String, DateTime, Float, Boolean, Text, Enum as SQLEnum
 from sqlalchemy.sql import func
 from sqlalchemy.orm import relationship
 import enum
@@ -36,7 +36,8 @@ class MarketData(Base):
     high_price = Column(Float)
     low_price = Column(Float)
     close_price = Column(Float)
-    volume = Column(Integer)
+    # Объём торгов MOEX может превышать предел INTEGER (2 147 483 647).
+    volume = Column(BigInteger)
     
     # Currency
     currency = Column(String(3), default="RUB")

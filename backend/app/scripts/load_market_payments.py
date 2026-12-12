@@ -11,24 +11,23 @@ docker exec -e PYTHONPATH=/app investment-backend-1 python app/scripts/load_mark
 """
 
 import asyncio
-import json
+import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
-import aiohttp
 from sqlalchemy import select
 
 from app.database import AsyncSessionLocal
+from app.moex_iss import MOEXImportError, fetch_iss_json, iss_rows, iss_session, moex_base_url, next_iss_offset
 from app.services.sync_progress_reporter import SyncProgressReporter
 from app.models.market_data import MarketData
 from app.models.payments import Currency, Payment, PaymentType
 from app.models.portfolio import AssetClass
 
 
-MOEX_BASE_URL = "https://iss.moex.com/iss"
 REQUEST_DELAY_SECONDS = 0.25
-REQUEST_TIMEOUT_SECONDS = 30
-RETRIES = 3
+logger = logging.getLogger(__name__)
 
 
 def parse_date(value: Optional[str]) -> Optional[datetime]:
@@ -42,19 +41,36 @@ def parse_date(value: Optional[str]) -> Optional[datetime]:
     return None
 
 
-async def fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[Dict[str, Any]]:
-    for attempt in range(RETRIES):
-        try:
-            timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
-            async with session.get(url, timeout=timeout) as response:
-                if response.status == 200:
-                    return await response.json()
-                if response.status in (404, 400):
-                    return None
-        except Exception:
-            pass
-        await asyncio.sleep(1 + attempt)
-    return None
+async def fetch_dividend_rows(session, ticker: str) -> list[dict] | None:
+    url = f"{moex_base_url()}/securities/{quote(ticker, safe='')}/dividends.json?iss.meta=off"
+    payload = await fetch_iss_json(session, url, missing_ok=True)
+    if "dividends" not in payload:
+        return None
+    return iss_rows(payload, "dividends")
+
+
+async def fetch_bond_payments(session, ticker: str) -> list[tuple[PaymentType, dict]]:
+    url = (
+        f"{moex_base_url()}/statistics/engines/stock/markets/bonds/bondization/"
+        f"{quote(ticker, safe='')}.json?from=2020-01-01&iss.meta=off"
+        "&iss.only=coupons,amortizations,coupons.cursor,amortizations.cursor"
+    )
+    start = 0
+    rows = []
+    while True:
+        payload = await fetch_iss_json(session, f"{url}&start={start}", missing_ok=True)
+        if not payload:
+            return rows
+        offsets = []
+        for table, kind in (("coupons", PaymentType.COUPON), ("amortizations", PaymentType.AMORTIZATION)):
+            rows.extend((kind, row) for row in iss_rows(payload, table))
+            offset = next_iss_offset(payload, table)
+            if offset is not None and offset > start:
+                offsets.append(offset)
+        if not offsets:
+            return rows
+        start = min(offsets)
+        await asyncio.sleep(REQUEST_DELAY_SECONDS)
 
 
 async def ensure_currency(db, code: str) -> None:
@@ -95,13 +111,14 @@ def _values_only_text(row_dict: Dict[str, Any]) -> str:
 
 
 async def upsert_dividend(
-    db, market_data_id: int, ticker: str, instrument_name: str, row_dict: Dict[str, Any]
+    db, market_data_id: int, ticker: str, instrument_name: str, row_dict: Dict[str, Any],
+    payment_type: PaymentType = PaymentType.DIVIDEND,
 ) -> str:
     record_date = parse_date(row_dict.get("registryclosedate"))
     payment_date = parse_date(row_dict.get("paymentdate"))
     declared_date = parse_date(row_dict.get("declareddate"))
     value = _to_float(row_dict.get("value"))
-    if value == 0:
+    if value == 0 or record_date is None:
         return "skipped"
 
     currency = (row_dict.get("currencyid") or "RUB").upper()
@@ -109,7 +126,7 @@ async def upsert_dividend(
 
     result = await db.execute(
         select(Payment).where(
-            Payment.payment_type == PaymentType.DIVIDEND,
+            Payment.payment_type == payment_type,
             Payment.ticker == ticker,
             Payment.record_date == record_date,
         )
@@ -131,7 +148,7 @@ async def upsert_dividend(
 
     db.add(
         Payment(
-            payment_type=PaymentType.DIVIDEND,
+            payment_type=payment_type,
             market_data_id=market_data_id,
             ticker=ticker,
             instrument_name=instrument_name or ticker,
@@ -155,12 +172,14 @@ async def upsert_coupon_or_amortization(
     row_dict: Dict[str, Any],
     payment_type: PaymentType,
 ) -> str:
-    payment_date = parse_date(row_dict.get("COUPONDATE"))
-    value = _to_float(row_dict.get("VALUE"))
-    if value == 0:
+    row_dict = {key.lower(): value for key, value in row_dict.items()}
+    date_field = "coupondate" if payment_type == PaymentType.COUPON else "amortdate"
+    payment_date = parse_date(row_dict.get(date_field))
+    value = _to_float(row_dict.get("value"))
+    if value == 0 or payment_date is None:
         return "skipped"
 
-    currency = (row_dict.get("FACEUNIT") or "RUB").upper()
+    currency = (row_dict.get("faceunit") or "RUB").upper()
     await ensure_currency(db, currency)
 
     result = await db.execute(
@@ -177,17 +196,22 @@ async def upsert_coupon_or_amortization(
         "market_data_id": market_data_id,
         "instrument_name": instrument_name or ticker,
         "payment_date": payment_date,
+        "record_date": parse_date(row_dict.get("recorddate")),
         "value": value,
+        "gross_value": _to_float(row_dict.get("value_rub")) or None,
+        "value_percent": _to_float(row_dict.get("valueprc")) or None,
         "currency": currency,
         "extra_data": extra_data,
     }
 
     if payment_type == PaymentType.COUPON:
-        common_fields["value_percent"] = _to_float(row_dict.get("VALUEPRC"), default=0.0) or None
-        common_fields["coupon_period"] = row_dict.get("COUPONPERIOD")
+        start_date = parse_date(row_dict.get("startdate"))
+        common_fields["coupon_period"] = row_dict.get("couponperiod") or (
+            (payment_date - start_date).days if start_date else None
+        )
     elif payment_type == PaymentType.AMORTIZATION:
-        common_fields["amortization_size"] = _to_float(row_dict.get("AMORTIZATIONSIZE"), default=0.0) or None
-        common_fields["remaining_nominal"] = _to_float(row_dict.get("NOMINAL"), default=0.0) or None
+        common_fields["amortization_size"] = value
+        common_fields["remaining_nominal"] = _to_float(row_dict.get("facevalue")) or None
 
     if existing:
         for field, val in common_fields.items():
@@ -203,40 +227,41 @@ async def load_dividends_for_stocks(
     http_session,
     stocks: List[Tuple[int, str, str]],
     reporter: Optional[SyncProgressReporter] = None,
+    payment_type: PaymentType = PaymentType.DIVIDEND,
 ) -> Dict[str, int]:
-    stats = {"inserted": 0, "updated": 0, "skipped": 0, "with_data": 0, "without_data": 0}
+    stats = {"inserted": 0, "updated": 0, "skipped": 0, "with_data": 0, "without_data": 0, "unavailable": 0}
     n = len(stocks)
 
     for idx, (market_data_id, ticker, name) in enumerate(stocks, start=1):
         if reporter:
             reporter.progress(idx - 1, n, ticker)
         elif n:
-            print(f"[stocks {idx}/{n}] {ticker}...", end=" ")
-        url = f"{MOEX_BASE_URL}/securities/{ticker}/dividends.json?iss.meta=off"
-        data = await fetch_json(http_session, url)
-        if not data or not data.get("dividends", {}).get("data"):
+            print(f"[{idx}/{n}] {ticker}...", end=" ")
+        rows = await fetch_dividend_rows(http_session, ticker)
+        if rows is None:
+            stats["unavailable"] += 1
+            detail = f"{ticker} — таблица выплат недоступна"
+        elif not rows:
             stats["without_data"] += 1
-            if not reporter:
-                print("no data")
-            await asyncio.sleep(REQUEST_DELAY_SECONDS)
-            continue
-
-        stats["with_data"] += 1
-        columns = data["dividends"].get("columns", [])
-        rows = data["dividends"].get("data", [])
-
-        for row in rows:
-            row_dict = dict(zip(columns, row))
-            result = await upsert_dividend(db, market_data_id, ticker, name or ticker, row_dict)
-            stats[result] += 1
-
-        await db.commit()
-        if not reporter:
-            print(f"{len(rows)} rows")
+            detail = f"{ticker} — нет выплат"
+        else:
+            stats["with_data"] += 1
+            for row in rows:
+                result = await upsert_dividend(db, market_data_id, ticker, name or ticker, row, payment_type)
+                stats[result] += 1
+            await db.commit()
+            detail = f"{ticker} — обработано выплат {len(rows)}"
         if reporter:
-            reporter.progress(idx, n, ticker)
+            reporter.progress(idx, n, detail)
+        else:
+            print(detail)
         await asyncio.sleep(REQUEST_DELAY_SECONDS)
 
+    if stats["unavailable"]:
+        raise MOEXImportError(
+            f"Публичный ISS не вернул таблицу dividends для {stats['unavailable']} из {n} инструментов. "
+            f"Добавлено выплат {stats['inserted']}, обновлено {stats['updated']}."
+        )
     return stats
 
 
@@ -254,21 +279,8 @@ async def load_coupon_and_amort_for_bonds(
             reporter.progress(idx - 1, n, ticker)
         elif n:
             print(f"[bonds {idx}/{n}] {ticker}...", end=" ")
-        url = (
-            f"{MOEX_BASE_URL}/statistics/engines/stock/markets/bonds/bondization/"
-            f"{ticker}.json?from=2020-01-01&iss.only=coupons,amortizations&iss.meta=off"
-        )
-        data = await fetch_json(http_session, url)
-        if not data:
-            stats["without_data"] += 1
-            if not reporter:
-                print("no data")
-            await asyncio.sleep(REQUEST_DELAY_SECONDS)
-            continue
-
-        coupon_rows = data.get("coupons", {}).get("data", [])
-        amort_rows = data.get("amortizations", {}).get("data", [])
-        if not coupon_rows and not amort_rows:
+        rows = await fetch_bond_payments(http_session, ticker)
+        if not rows:
             stats["without_data"] += 1
             if not reporter:
                 print("no rows")
@@ -277,25 +289,15 @@ async def load_coupon_and_amort_for_bonds(
 
         stats["with_data"] += 1
 
-        coupon_cols = data.get("coupons", {}).get("columns", [])
-        for row in coupon_rows:
-            row_dict = dict(zip(coupon_cols, row))
+        for kind, row in rows:
             result = await upsert_coupon_or_amortization(
-                db, market_data_id, ticker, name or ticker, row_dict, PaymentType.COUPON
-            )
-            stats[result] += 1
-
-        amort_cols = data.get("amortizations", {}).get("columns", [])
-        for row in amort_rows:
-            row_dict = dict(zip(amort_cols, row))
-            result = await upsert_coupon_or_amortization(
-                db, market_data_id, ticker, name or ticker, row_dict, PaymentType.AMORTIZATION
+                db, market_data_id, ticker, name or ticker, row, kind
             )
             stats[result] += 1
 
         await db.commit()
         if not reporter:
-            print(f"coupons={len(coupon_rows)}, amort={len(amort_rows)}")
+            print(f"{len(rows)} выплат")
         if reporter:
             reporter.progress(idx, n, ticker)
         await asyncio.sleep(REQUEST_DELAY_SECONDS)
@@ -310,13 +312,13 @@ async def run_stock_dividends_sync(reporter: Optional[SyncProgressReporter] = No
         await ensure_currency(db, "EUR")
         await db.commit()
 
-        stocks, bonds = await get_tickers_from_market_data(db)
+        stocks, _ = await get_tickers_from_market_data(db)
         if not stocks:
             if reporter:
                 reporter.progress(0, 0, "нет акций в market_data")
             return {}
 
-        async with aiohttp.ClientSession(headers={"User-Agent": "investment-service/1.0"}) as http_session:
+        async with iss_session() as http_session:
             return await load_dividends_for_stocks(db, http_session, stocks, reporter)
 
 
@@ -327,47 +329,30 @@ async def run_bond_coupons_sync(reporter: Optional[SyncProgressReporter] = None)
         await ensure_currency(db, "EUR")
         await db.commit()
 
-        stocks, bonds = await get_tickers_from_market_data(db)
+        _, bonds = await get_tickers_from_market_data(db)
         if not bonds:
             if reporter:
                 reporter.progress(0, 0, "нет облигаций в market_data")
             return {}
 
-        async with aiohttp.ClientSession(headers={"User-Agent": "investment-service/1.0"}) as http_session:
+        async with iss_session() as http_session:
             return await load_coupon_and_amort_for_bonds(db, http_session, bonds, reporter)
 
 
+async def run_payment_imports(*loaders) -> None:
+    errors = []
+    for load in loaders:
+        try:
+            print(f"{load.__name__}: {await load()}")
+        except Exception as exc:
+            errors.append(str(exc))
+            logger.exception("Ошибка импорта выплат в %s", load.__name__)
+    if errors:
+        raise MOEXImportError(" · ".join(errors))
+
+
 async def main() -> None:
-    print("=" * 80)
-    print("MOEX payments loader from market_data (stocks + bonds)")
-    print("=" * 80)
-
-    async with AsyncSessionLocal() as db:
-        stocks, bonds = await get_tickers_from_market_data(db)
-        print(f"Stocks in market_data: {len(stocks)}")
-        print(f"Bonds in market_data:  {len(bonds)}")
-
-        if not stocks and not bonds:
-            print("No stocks/bonds found in market_data, nothing to load.")
-            return
-
-    stock_stats = await run_stock_dividends_sync()
-    bond_stats = await run_bond_coupons_sync()
-
-    print("\n" + "=" * 80)
-    print("DONE")
-    print("=" * 80)
-    print(
-        "Dividends (stocks): "
-        f"inserted={stock_stats.get('inserted', 0)} updated={stock_stats.get('updated', 0)} "
-        f"skipped={stock_stats.get('skipped', 0)} with_data={stock_stats.get('with_data', 0)} without_data={stock_stats.get('without_data', 0)}"
-    )
-    print(
-        "Coupons+Amortizations (bonds): "
-        f"inserted={bond_stats.get('inserted', 0)} updated={bond_stats.get('updated', 0)} "
-        f"skipped={bond_stats.get('skipped', 0)} with_data={bond_stats.get('with_data', 0)} without_data={bond_stats.get('without_data', 0)}"
-    )
-    print("=" * 80)
+    await run_payment_imports(run_stock_dividends_sync, run_bond_coupons_sync)
 
 
 if __name__ == "__main__":

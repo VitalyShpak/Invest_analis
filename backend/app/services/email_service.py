@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import smtplib
+import ssl
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import TYPE_CHECKING, Optional
@@ -48,14 +49,16 @@ class EmailService:
             if html_body:
                 msg.attach(MIMEText(html_body, "html", "utf-8"))
             if cfg.SMTP_USE_SSL:
-                with smtplib.SMTP_SSL(cfg.SMTP_HOST, cfg.SMTP_PORT, timeout=30) as server:
+                with smtplib.SMTP_SSL(
+                    cfg.SMTP_HOST, cfg.SMTP_PORT, timeout=30, context=ssl.create_default_context()
+                ) as server:
                     if cfg.SMTP_USER:
                         server.login(cfg.SMTP_USER, cfg.SMTP_PASSWORD)
                     server.sendmail(cfg.SMTP_FROM, [to_email], msg.as_string())
             else:
                 with smtplib.SMTP(cfg.SMTP_HOST, cfg.SMTP_PORT, timeout=30) as server:
                     if cfg.SMTP_USE_TLS:
-                        server.starttls()
+                        server.starttls(context=ssl.create_default_context())
                     if cfg.SMTP_USER:
                         server.login(cfg.SMTP_USER, cfg.SMTP_PASSWORD)
                     server.sendmail(cfg.SMTP_FROM, [to_email], msg.as_string())

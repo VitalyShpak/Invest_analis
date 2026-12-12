@@ -257,27 +257,12 @@ class MarketService:
         if cached_data:
             return cached_data
         
-        # Fetch from MOEX
-        info = await self.moex_service.get_security_info(ticker_upper)
-        price_data = await self.moex_service.get_market_data(ticker_upper)
-        
-        if not info or not price_data:
-            return None
-        
-        # Determine asset class (company_description — только вручную: backfill / rebuild скрипты)
-        asset_class = await self.moex_service.determine_asset_class(ticker_upper)
-
-        # Cache the data
-        await self.cache_service.set_cached_data(
-            ticker=ticker_upper,
-            name=info.get("name", info.get("short_name", ticker_upper)),
-            asset_class=asset_class.value,
-            price_data=price_data,
-            company_description=None,
-        )
-        
-        # Get from cache now
-        return await self.cache_service.get_cached_data(ticker_upper)
+        refreshed = await self.refresh_market_data(ticker_upper)
+        if refreshed:
+            return refreshed
+        result = await self.db.execute(select(MarketData).where(MarketData.ticker == ticker_upper))
+        stored = result.scalar_one_or_none()
+        return self.cache_service._market_data_to_dict(stored) if stored else None
     
     async def get_historical_data(
         self,
@@ -316,7 +301,7 @@ class MarketService:
         )
         md_id = md_row.scalar_one_or_none()
         if md_id is None:
-            return []
+            return await self.get_historical_data(t, from_d.isoformat(), to_d.isoformat())
 
         res = await self.db.execute(
             select(SecurityDailyPrice)
@@ -339,7 +324,9 @@ class MarketService:
                     "volume": row.volume,
                 }
             )
-        return out
+        if out:
+            return out
+        return await self.get_historical_data(t, from_d.isoformat(), to_d.isoformat())
     
     async def refresh_market_data(self, ticker: str) -> Optional[Dict[str, Any]]:
         """Force refresh market data from MOEX"""
@@ -707,7 +694,7 @@ class MarketService:
             asyncio.create_task(self._refresh_stale_securities(stale_tickers))
         
         # If no data in DB, fetch initial list from MOEX
-        if not results:
+        if not results and total == 0 and offset == 0:
             results = await self._fetch_initial_from_moex(asset_class, limit)
             total = len(results)
         
@@ -730,7 +717,10 @@ class MarketService:
             "stock": ("stock", "shares"),
             "bond": ("stock", "bonds"),
             "etf": ("stock", "shares"),
+            "fund": ("stock", "shares"),
             "futures": ("futures", "forts"),
+            "options": ("futures", "options"),
+            "currency": ("currency", "selt"),
         }
         
         if asset_class.lower() not in market_map:
@@ -739,7 +729,7 @@ class MarketService:
         engine, market = market_map[asset_class.lower()]
         
         try:
-            securities = await self.moex_service.get_securities_list(engine, market, limit)
+            securities = await self.moex_service.get_securities_list(engine, market, limit, asset_class.lower())
             
             results = []
             for sec in securities:

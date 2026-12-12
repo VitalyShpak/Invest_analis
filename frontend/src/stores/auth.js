@@ -8,6 +8,7 @@ export const useAuthStore = defineStore('auth', () => {
   const user = ref(null)
   
   const isAuthenticated = computed(() => !!token.value)
+  const isAdmin = computed(() => user.value?.role === 'admin' && user.value?.is_verified === true)
   
   async function login(email, password) {
     const response = await api.post('/auth/login', { email, password })
@@ -88,6 +89,7 @@ export const useAuthStore = defineStore('auth', () => {
     refreshToken,
     user,
     isAuthenticated,
+    isAdmin,
     login,
     register,
     verifyEmail,

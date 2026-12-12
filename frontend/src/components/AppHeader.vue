@@ -3,9 +3,12 @@
     <div class="header-left">
       <h1 class="logo">ИнвестАнализ</h1>
       <nav class="nav">
+        <router-link v-if="authStore.isAdmin" to="/admin" class="nav-link" :class="{ active: activeNav === 'admin' }">Администрирование</router-link>
+        <template v-else>
         <router-link to="/portfolio" class="nav-link" :class="{ active: activeNav === 'portfolio' }">Портфель</router-link>
         <router-link to="/analytics" class="nav-link" :class="{ active: activeNav === 'analytics' }">Аналитика</router-link>
         <router-link to="/markets" class="nav-link" :class="{ active: activeNav === 'markets' }">Рынки</router-link>
+        </template>
       </nav>
     </div>
     <div class="header-right">
@@ -19,6 +22,7 @@
           <div class="profile-info">
             <p class="profile-name">{{ user?.full_name || user?.username }}</p>
             <p class="profile-email">{{ user?.email }}</p>
+            <p v-if="authStore.isAdmin" class="profile-email">Технический администратор</p>
           </div>
           <div class="dropdown-divider"></div>
           <button @click="handleLogout">Выйти</button>

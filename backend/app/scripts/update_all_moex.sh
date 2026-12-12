@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Скрипт для обновления всех рыночных данных с MOEX
-# Запуск: docker exec -e PYTHONPATH=/app investment-backend-1 bash app/scripts/update_all_moex.sh
+# Запуск из корня: docker compose exec backend bash app/scripts/update_all_moex.sh
 
 set -e
 
@@ -9,31 +9,32 @@ echo "  ОБНОВЛЕНИЕ ВСЕХ РЫНОЧНЫХ ДАННЫХ С MOEX"
 echo "  Время начала: $(date '+%Y-%m-%d %H:%M:%S')"
 echo "============================================================"
 
-cd /app/app/scripts
+cd "$(dirname "$0")/../.."
 
 echo ""
 echo "▶️  Загрузка акций..."
-python load_moex_stocks.py
+python -m app.scripts.load_moex_stocks
 
 echo ""
 echo "▶️  Загрузка облигаций..."
-python load_moex_bonds.py
+python -m app.scripts.load_moex_bonds
 
 echo ""
 echo "▶️  Загрузка ETF..."
-python load_moex_etf.py
+python -m app.scripts.load_moex_funds
 
 echo ""
 echo "▶️  Загрузка фьючерсов..."
-python load_moex_futures.py
+python -m app.scripts.load_moex_futures
 
 echo ""
 echo "▶️  Загрузка опционов..."
-python load_moex_options.py
+python -m app.scripts.load_moex_options
 
 echo ""
 echo "▶️  Загрузка валют..."
-python load_moex_currency.py
+python -m app.scripts.load_moex_currency
+python -m app.scripts.load_moex_currency_rates
 
 echo ""
 echo "============================================================"

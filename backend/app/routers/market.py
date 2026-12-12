@@ -85,7 +85,7 @@ async def get_security_payments(
     )
     rows = rows_result.scalars().all()
 
-    if not rows:
+    if not total:
         mock_rows, mock_total = build_security_mock_payments(t, kind, limit, offset)
         items = [
             SecurityPaymentItem(
@@ -117,6 +117,19 @@ async def get_security_payments(
     ]
 
     return SecurityPaymentsPage(items=items, total=total, limit=limit, offset=offset)
+
+
+@router.get("/securities/list")
+async def get_all_securities(
+    limit: int = Query(100, ge=1, le=500),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get all securities from DB with auto-refresh from MOEX if stale"""
+    market_service = MarketService(db)
+    result = await market_service.get_all_securities_from_db(limit)
+
+    return {"securities": result, "total": len(result)}
 
 
 @router.get("/securities/{ticker}", response_model=MarketDataResponse)
@@ -193,19 +206,6 @@ async def refresh_security_data(
         raise HTTPException(status_code=404, detail="Security not found")
     
     return data
-
-
-@router.get("/securities/list")
-async def get_all_securities(
-    limit: int = Query(100, ge=1, le=500),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Get all securities from DB with auto-refresh from MOEX if stale"""
-    market_service = MarketService(db)
-    result = await market_service.get_all_securities_from_db(limit)
-    
-    return {"securities": result, "total": len(result)}
 
 
 @router.get("/search")

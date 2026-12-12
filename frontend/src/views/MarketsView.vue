@@ -173,9 +173,6 @@ async function fetchEtfAndFundsCombined(isInitial = false) {
   } catch (err) {
     console.error('Error fetching ETF+fund:', err)
     error.value = 'Не удалось загрузить данные'
-    if (isInitial) {
-      assets.value = getMockAssets('etf')
-    }
   } finally {
     loading.value = false
     loadingMore.value = false
@@ -222,9 +219,6 @@ async function fetchAssetsByClass(assetClass, isInitial = false) {
   } catch (err) {
     console.error('Error fetching assets by class:', err)
     error.value = 'Не удалось загрузить данные'
-    if (isInitial) {
-      assets.value = getMockAssets(assetClass)
-    }
   } finally {
     loading.value = false
     loadingMore.value = false
@@ -235,76 +229,6 @@ async function fetchAssetsByClass(assetClass, isInitial = false) {
 async function loadMore() {
   if (loadingMore.value || !hasMore.value) return
   await fetchAssetsByClass(selectedClass.value, false)
-}
-
-// Fetch assets
-async function fetchAssets() {
-  loading.value = true
-  error.value = ''
-  
-  try {
-    const response = await api.get('/market/by-class/stock', {
-      params: { limit: pageSize, offset: 0 }
-    })
-    
-    let securities = response.data.securities || []
-    
-    if (securities.length === 0) {
-      assets.value = getMockAssets(selectedClass.value)
-      loading.value = false
-      return
-    }
-    
-    const portfolioTickers = portfolioStore.allAssets?.map(a => a.ticker) || []
-    assets.value = securities.map(asset => {
-      if (portfolioTickers.includes(asset.ticker)) {
-        const portfolioAsset = portfolioStore.allAssets?.find(a => a.ticker === asset.ticker)
-        if (portfolioAsset) {
-          return {
-            ...asset,
-            quantity: portfolioAsset.quantity,
-            average_price: portfolioAsset.average_price,
-            inPortfolio: true,
-          }
-        }
-      }
-      return { ...asset, inPortfolio: false }
-    })
-    
-    currentOffset.value = securities.length
-    hasMore.value = response.data.has_more || false
-    
-  } catch (err) {
-    console.error('Error fetching assets:', err)
-    error.value = 'Не удалось загрузить данные. Показаны тестовые данные.'
-    assets.value = getMockAssets(selectedClass.value)
-  } finally {
-    loading.value = false
-  }
-}
-
-function getMockAssets(assetClass) {
-  const mockData = {
-    stock: [
-      { ticker: 'SBER', name: 'Сбербанк', last_price: 325.50, change: 1.2 },
-      { ticker: 'GAZP', name: 'Газпром', last_price: 158.20, change: -0.5 },
-      { ticker: 'LKOH', name: 'Лукойл', last_price: 8950.00, change: 0.8 },
-      { ticker: 'YNDX', name: 'Яндекс', last_price: 4200.00, change: 2.1 },
-    ],
-    bond: [
-      { ticker: 'RU000A0JXVC1', name: 'ОФЗ 26207', last_price: 98.5, change: 0.05 },
-    ],
-    etf: [
-      { ticker: 'SBERP', name: 'Сбербанк Индекс Мосбиржи', last_price: 3200.00, change: 0.9, asset_class: 'etf' },
-      { ticker: 'TMOS', name: 'Тинькофф Вечный портфель', last_price: 15.2, change: 0.1, asset_class: 'fund' },
-    ],
-    futures: [],
-    options: [],
-    currency: [
-      { ticker: 'USD/RUB', name: 'Доллар/Рубль', last_price: 92.50, change: 0.3 },
-    ],
-  }
-  return mockData[assetClass] || []
 }
 
 function openAssetModal(asset) {
@@ -343,7 +267,7 @@ function handleSearchSelect(asset) {
 
 onMounted(async () => {
   await portfolioStore.fetchAllData()
-  await fetchAssets()
+  await fetchAssetsByClass(selectedClass.value, true)
 })
 </script>
 

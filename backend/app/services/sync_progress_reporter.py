@@ -76,6 +76,8 @@ class SyncProgressReporter:
     def _emit_stream(self, text: str) -> None:
         if self._stream_queue is None:
             return
+        if self._stream_queue.full():
+            self._stream_queue.get_nowait()
         self._stream_queue.put_nowait(text)
 
     def set_stage(self, title: str) -> None:

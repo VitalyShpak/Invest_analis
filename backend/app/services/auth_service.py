@@ -64,6 +64,7 @@ class AuthService:
             full_name=user_data.full_name,
             hashed_password=get_password_hash(user_data.password),
             is_verified=False,
+            role="user",
             verification_token=verification_token,
             verification_token_expires=expires_at,
         )
@@ -177,6 +178,8 @@ class AuthService:
         user = result_user.scalar_one_or_none()
         if not user:
             raise ValueError("Invalid or expired refresh token")
+        if not user.is_active:
+            raise ValueError("Account is disabled")
         if self._must_verify_email(user):
             raise ValueError("Подтвердите email по ссылке из письма перед входом")
         

@@ -4,7 +4,7 @@ import asyncio
 
 from app.config import settings
 from app.database import init_db
-from app.routers import auth, users, portfolio, market, analytics, maintenance
+from app.routers import auth, users, portfolio, market, analytics, maintenance, admin
 from app.scripts.load_moex_currency_rates import load_moex_currency_rates
 from app.services.scheduled_data_sync_service import start_data_sync_scheduler
 
@@ -37,6 +37,7 @@ app.include_router(portfolio.router, prefix="/api")
 app.include_router(market.router, prefix="/api")
 app.include_router(analytics.router, prefix="/api")
 app.include_router(maintenance.router, prefix="/api")
+app.include_router(admin.router, prefix="/api")
 _currency_rates_task = None
 _data_sync_task = None
 

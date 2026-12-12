@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.moex_iss_description import parse_moex_iss_instrument_meta
 
-DEFAULT_MOEX_ISS_BASE = "https://iss.moex.com/iss"
+from app.moex_iss import iss_httpx_client, moex_base_url
 
 STORED_SUMMARY_MAX_SENTENCES = 4
 STORED_SUMMARY_MAX_CHARS = 1800
@@ -309,10 +309,11 @@ async def fetch_company_summary_ru(
     if not t:
         return None
     try:
-        r = await client.get(
-            f"{moex_base.rstrip('/')}/securities/{t}.json",
-            params={"iss.meta": "off", "iss.only": "description"},
-        )
+        async with iss_httpx_client(moex_base) as iss:
+            r = await iss.get(
+                f"{moex_base.rstrip('/')}/securities/{t}.json",
+                params={"iss.meta": "off", "iss.only": "description"},
+            )
         payload: Dict[str, Any] = {}
         if r.status_code == 200:
             payload = r.json()
@@ -384,7 +385,7 @@ def print_wiki_progress_line(done: int, total: int, ticker: str, bar_width: int 
 async def apply_company_descriptions_to_db(
     db: AsyncSession,
     tickers: List[str],
-    moex_base: str = DEFAULT_MOEX_ISS_BASE,
+    moex_base: Optional[str] = None,
     concurrency: int = 3,
     progress_callback: Optional[Callable[[int, int, str], None]] = None,
 ) -> int:
@@ -396,6 +397,7 @@ async def apply_company_descriptions_to_db(
     tickers_u = list({x.upper().strip() for x in tickers if x and str(x).strip()})
     if not tickers_u:
         return 0
+    moex_base = moex_base or moex_base_url()
     sem = asyncio.Semaphore(concurrency)
     n_total = len(tickers_u)
     lock = asyncio.Lock()

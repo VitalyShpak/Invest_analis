@@ -12,15 +12,16 @@ import asyncio
 import sys
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import aiohttp
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.database import AsyncSessionLocal
+from app.moex_iss import MOEXImportError, fetch_iss_json, iss_session, moex_base_url, next_iss_offset
 from app.models.market_data import MarketData
 from app.models.portfolio import AssetClass
 from app.models.security_daily_price import SecurityDailyPrice
@@ -34,7 +35,7 @@ def _engine_market_for_class(ac: AssetClass) -> Optional[Tuple[str, str]]:
         AssetClass.FUND: ("stock", "shares"),
         AssetClass.BOND: ("stock", "bonds"),
         AssetClass.FUTURES: ("futures", "forts"),
-        AssetClass.OPTIONS: ("futures", "forts"),
+        AssetClass.OPTIONS: ("futures", "options"),
         AssetClass.CURRENCY: ("currency", "selt"),
         AssetClass.COMMODITY: ("stock", "shares"),
         AssetClass.CRYPTO: ("stock", "shares"),
@@ -114,16 +115,6 @@ def _parse_row_to_bar(columns: List[str], row: List[Any]) -> Optional[Dict[str, 
     }
 
 
-async def _fetch_json(session: aiohttp.ClientSession, url: str) -> Optional[dict]:
-    try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
-            if resp.status != 200:
-                return None
-            return await resp.json()
-    except Exception:
-        return None
-
-
 async def fetch_moex_daily_bars(
     session: aiohttp.ClientSession,
     base_url: str,
@@ -135,16 +126,16 @@ async def fetch_moex_daily_bars(
     page_size: int = 100,
 ) -> List[Dict[str, Any]]:
     """Все дневные бары за период (пагинация start)."""
-    sec = secid.upper()
+    sec = quote(secid.upper(), safe="")
     out: List[Dict[str, Any]] = []
     start = 0
     while True:
         url = (
             f"{base_url.rstrip('/')}/history/engines/{engine}/markets/{market}"
-            f"/securities/{sec}.json?from={date_from}&to={date_to}"
-            f"&start={start}&limit={page_size}"
+            f"/securities/{sec}.json?from={date_from}&till={date_to}"
+            f"&start={start}&limit={page_size}&iss.only=history,history.cursor&iss.meta=off"
         )
-        data = await _fetch_json(session, url)
+        data = await fetch_iss_json(session, url, missing_ok=True)
         if not data:
             break
         block = data.get("history") or {}
@@ -156,9 +147,10 @@ async def fetch_moex_daily_bars(
             bar = _parse_row_to_bar(columns, row)
             if bar:
                 out.append(bar)
-        if len(rows) < page_size:
+        offset = next_iss_offset(data, "history")
+        if offset is None or offset <= start:
             break
-        start += page_size
+        start = offset
         await asyncio.sleep(0.15)
     # уникальность по дню на случай пересечения страниц
     seen = set()
@@ -236,7 +228,7 @@ async def run_for_asset_classes(
 
     date_from = from_d.isoformat()
     date_to = to_d.isoformat()
-    base_url = settings.MOEX_BASE_URL
+    base_url = moex_base_url()
 
     async with AsyncSessionLocal() as db:
         result = await db.execute(
@@ -247,7 +239,8 @@ async def run_for_asset_classes(
     total = len(rows)
     done = 0
 
-    async with aiohttp.ClientSession() as http:
+    errors = 0
+    async with iss_session() as http:
         for md in rows:
             em = _engine_market_for_class(md.asset_class)
             if not em:
@@ -269,11 +262,14 @@ async def run_for_asset_classes(
                 async with AsyncSessionLocal() as db2:
                     await _upsert_bars(db2, md.id, bars)
                     await db2.commit()
-            except Exception:
-                pass
+            except Exception as exc:
+                errors += 1
+                print(f"\nОшибка загрузки истории для {md.ticker}: {exc}", file=sys.stderr)
             done += 1
             sys.stdout.write(f"\rЗагружено: {done} / {total}")
             sys.stdout.flush()
             await asyncio.sleep(0.1)
 
     sys.stdout.write("\n")
+    if errors:
+        raise MOEXImportError(f"Ошибка загрузки истории для {errors} из {total} инструментов")

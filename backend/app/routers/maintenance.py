@@ -30,7 +30,7 @@ async def _resolve_moex_sync_caller(
     """
     Допуск:
     - заголовок X-MOEX-Sync-Token совпадает с DATA_SYNC_MANUAL_SECRET (если секрет задан);
-    - или Bearer JWT подтверждённого пользователя.
+    - или Bearer JWT подтверждённого администратора.
     Если секрет в .env не задан — только JWT.
     """
     secret = (settings.DATA_SYNC_MANUAL_SECRET or "").strip()
@@ -50,8 +50,10 @@ async def _resolve_moex_sync_caller(
         )
     token = auth.split(" ", 1)[1].strip()
     payload = decode_token(token)
+    if payload.get("type") != "access":
+        raise HTTPException(status_code=401, detail="Нужен access token")
     user_id = payload.get("sub")
-    if user_id is None:
+    if user_id is None or not str(user_id).isdigit():
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный токен")
 
     result = await db.execute(select(User).where(User.id == int(user_id)))
@@ -60,10 +62,10 @@ async def _resolve_moex_sync_caller(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Пользователь не найден")
     if not user.is_active:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Аккаунт отключён")
-    if not user.is_verified and user.verification_token:
+    if user.role != "admin" or not user.is_verified:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Подтвердите email по ссылке из письма",
+            detail="Доступ только для подтверждённого администратора",
         )
     return user
 
@@ -124,22 +126,22 @@ async def moex_full_sync_stream(
     - откройте в **новой вкладке** URL (см. ниже) с `moex_sync_token`, если задан `DATA_SYNC_MANUAL_SECRET`;
     - или в терминале: `curl -N -H "Authorization: Bearer TOKEN" http://localhost:8000/api/maintenance/moex-full-sync/stream`
 
-    Пока идёт этот поток, параллельный POST `/moex-full-sync` будет ждать (общая блокировка).
+    Пока идёт этот поток, параллельный POST `/moex-full-sync` вернёт 409.
     """
     async def event_source() -> AsyncIterator[bytes]:
         q: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=2000)
         reporter = SyncProgressReporter(stream_queue=q)
 
-        async def runner() -> None:
+        async def runner() -> Optional[str]:
             try:
                 await moex_sync.run_full_data_sync(reporter)
-            except Exception as e:
-                try:
-                    await q.put(f"[DATA_SYNC] ФАТАЛЬНАЯ ОШИБКА: {e}\n")
-                except asyncio.QueueFull:
-                    pass
+                return None
+            except Exception as exc:
+                return str(exc)
             finally:
-                await q.put(None)
+                if q.full():
+                    q.get_nowait()
+                q.put_nowait(None)
 
         task = asyncio.create_task(runner())
         try:
@@ -149,9 +151,9 @@ async def moex_full_sync_stream(
                     break
                 payload = json.dumps({"line": chunk}, ensure_ascii=False)
                 yield f"data: {payload}\n\n".encode("utf-8")
-            exc = task.exception()
-            if exc is not None:
-                err_line = json.dumps({"error": str(exc)}, ensure_ascii=False)
+            error = await task
+            if error is not None:
+                err_line = json.dumps({"error": error}, ensure_ascii=False)
                 yield f"data: {err_line}\n\n".encode("utf-8")
         finally:
             if not task.done():
